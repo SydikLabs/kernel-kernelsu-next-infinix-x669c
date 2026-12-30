@@ -27,59 +27,59 @@ jobs:
           test -s stock_boot.img || { echo "stock_boot.img kosong"; exit 1; }
           ls -lh stock_boot.img
 
-      - name: Clone kernel source & cari root kernel
+      - name: Clone kernel source X669C
         run: |
           rm -rf ksrc
           git clone --depth=1 https://github.com/InnovaTexProject/kernel-source-infinix-x669c.git ksrc
 
-          echo "=== Root ksrc ==="
-          ls -la ksrc | head -n 40
-          echo "=== Cari Makefile ==="
-          find ksrc -maxdepth 4 -name Makefile | head -n 30
+          test -f ksrc/Makefile || { echo "ksrc/Makefile tidak ada"; exit 1; }
+          test -d ksrc/arch/arm64 || { echo "ksrc/arch/arm64 tidak ada"; exit 1; }
 
-          KDIR=""
-          while IFS= read -r mf; do
-            d=$(dirname "$mf")
-            if grep -q "^VERSION =" "$mf" 2>/dev/null && [ -f "$d/scripts/kconfig/Makefile" ]; then
-              KDIR="$d"
-              break
-            fi
-          done < <(find ksrc -maxdepth 4 -name Makefile 2>/dev/null)
+          echo "KDIR=ksrc" >> "$GITHUB_ENV"
 
-          if [ -z "$KDIR" ]; then
-            echo "Tidak ketemu root kernel dengan scripts/kconfig/Makefile"
-            echo "=== Isi ksrc/scripts ==="
-            ls -la ksrc/scripts 2>/dev/null || true
-            echo "=== Isi ksrc/scripts/kconfig ==="
-            ls -la ksrc/scripts/kconfig 2>/dev/null || true
-            exit 1
+      - name: Lengkapi scripts dari vanilla Linux 4.19.325
+        run: |
+          cd ksrc
+
+          if [ ! -f scripts/kconfig/Makefile ]; then
+            echo "scripts tidak ada di repo kernel. Ambil dari vanilla Linux 4.19.325..."
+            cd ..
+
+            wget -q https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.19.325.tar.xz
+            tar -xf linux-4.19.325.tar.xz linux-4.19.325/scripts
+            rm -rf ksrc/scripts
+            cp -r linux-4.19.325/scripts ksrc/scripts
+
+            # Beberapa build butuh Kbuild/Kconfig host; pastikan ada
+            [ -f ksrc/Kbuild ] || cp linux-4.19.325/Kbuild ksrc/ || true
+            [ -f ksrc/Kconfig ] || cp linux-4.19.325/Kconfig ksrc/ || true
+
+            rm -f linux-4.19.325.tar.xz
+            rm -rf linux-4.19.325
+
+            cd ksrc
+          else
+            echo "scripts sudah ada"
           fi
 
-          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
-          echo "Kernel root: $KDIR"
+          ls -la scripts/kconfig/Makefile
+          chmod +x scripts/config 2>/dev/null || true
 
-      - name: Siapkan .config
+      - name: Siapkan .config + NetHunter
         run: |
-          cd "$KDIR"
+          cd ksrc
 
-          CFG=$(find /home/runner/work -maxdepth 5 -name "x669c-4.19.325.config" 2>/dev/null | head -n 1)
-
+          CFG=$(find "$GITHUB_WORKSPACE" -maxdepth 3 -name "x669c-4.19.325.config" 2>/dev/null | head -n 1)
           if [ -n "$CFG" ]; then
             echo "Pakai config: $CFG"
             cp "$CFG" .config
           elif [ -f arch/arm64/configs/boratf_defconfig ]; then
             echo "Pakai boratf_defconfig"
             make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- boratf_defconfig
-          elif ls arch/arm64/configs/*x669c* >/dev/null 2>&1; then
-            DEF=$(basename $(ls arch/arm64/configs/*x669c* | head -n 1))
-            echo "Pakai $DEF"
-            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "$DEF"
           else
-            echo "Config tidak ditemukan"
-            exit 1
+            echo "Config tidak ditemukan"; exit 1
           fi
 
-          chmod +x scripts/config 2>/dev/null || true
           scripts/config --file .config \
             --enable SYSVIPC \
             --enable USB_CONFIGFS \
@@ -107,13 +107,14 @@ jobs:
 
       - name: Compile kernel
         run: |
-          cd "$KDIR"
+          cd ksrc
           export ARCH=arm64
           export SUBARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export KBUILD_BUILD_USER="github"
           export KBUILD_BUILD_HOST="actions"
-          KFLAGS="-Wno-error -fcommon -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread -Wno-format-truncation"
+
+          KFLAGS="-Wno-error -fcommon -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread -Wno-format-truncation -Wno-unused-but-set-variable"
 
           if make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) KCFLAGS="$KFLAGS" HOSTCFLAGS="-fcommon" Image.gz-dtb; then
             echo "Sukses Image.gz-dtb"
@@ -135,13 +136,22 @@ jobs:
 
           ./magiskboot unpack stock_boot.img
 
-          KOUT="$KDIR/arch/arm64/boot"
-          if [ -f "$KOUT/Image.gz-dtb" ]; then
-            cp "$KOUT/Image.gz-dtb" kernel
-          elif [ -f "$KOUT/Image.gz" ]; then
-            cp "$KOUT/Image.gz" kernel
+          STOCK_GZIP=0
+          if [ -f kernel ] && [ "$(head -c 2 kernel | od -An -tx1 | tr -d ' ')" = "1f8b" ]; then
+            STOCK_GZIP=1
+          fi
+
+          KOUT="ksrc/arch/arm64/boot"
+          if [ "$STOCK_GZIP" = "1" ]; then
+            if [ -f "$KOUT/Image.gz-dtb" ]; then
+              cp "$KOUT/Image.gz-dtb" kernel
+            elif [ -f "$KOUT/Image.gz" ]; then
+              cp "$KOUT/Image.gz" kernel
+            else
+              gzip -c "$KOUT/Image" > kernel
+            fi
           else
-            gzip -c "$KOUT/Image" > kernel
+            cp "$KOUT/Image" kernel
           fi
 
           ./magiskboot repack stock_boot.img new_boot.img
