@@ -31,10 +31,8 @@ jobs:
         run: |
           rm -rf ksrc
           git clone --depth=1 https://github.com/InnovaTexProject/kernel-source-infinix-x669c.git ksrc
-
           test -f ksrc/Makefile || { echo "ksrc/Makefile tidak ada"; exit 1; }
           test -d ksrc/arch/arm64 || { echo "ksrc/arch/arm64 tidak ada"; exit 1; }
-
           echo "KDIR=ksrc" >> "$GITHUB_ENV"
 
       - name: Lengkapi scripts dari vanilla Linux 4.19.325
@@ -50,7 +48,6 @@ jobs:
             rm -rf ksrc/scripts
             cp -r linux-4.19.325/scripts ksrc/scripts
 
-            # Beberapa build butuh Kbuild/Kconfig host; pastikan ada
             [ -f ksrc/Kbuild ] || cp linux-4.19.325/Kbuild ksrc/ || true
             [ -f ksrc/Kconfig ] || cp linux-4.19.325/Kconfig ksrc/ || true
 
@@ -64,6 +61,19 @@ jobs:
 
           ls -la scripts/kconfig/Makefile
           chmod +x scripts/config 2>/dev/null || true
+
+      - name: Patch Kconfig recursive dependency
+        run: |
+          cd ksrc
+
+          echo "=== Sebelum patch ==="
+          grep -n "GCC_PLUGIN_STRUCTLEAK_BYREF_ALL" security/Kconfig.hardening || true
+
+          # Putus recursive dependency: hapus select GCC_PLUGIN_STRUCTLEAK_BYREF_ALL
+          sed -i '/select GCC_PLUGIN_STRUCTLEAK_BYREF_ALL/d' security/Kconfig.hardening
+
+          echo "=== Sesudah patch ==="
+          grep -n "GCC_PLUGIN_STRUCTLEAK_BYREF_ALL" security/Kconfig.hardening || true
 
       - name: Siapkan .config + NetHunter
         run: |
