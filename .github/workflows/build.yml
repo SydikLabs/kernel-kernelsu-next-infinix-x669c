@@ -1,4 +1,4 @@
-name: Build X669C Kernel
+name: Build X669C NetHunter KSU BootImg
 
 on:
   workflow_dispatch:
@@ -14,84 +14,88 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential ccache curl flex git gnupg gperf \
+            bc bison build-essential ccache curl flex git gnupg gperf unzip p7zip-full \
             libelf-dev liblz4-tool libssl-dev libxml2 libxml2-utils lzop \
             pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
             python3 device-tree-compiler gcc-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu
 
-      - name: Locate or clone kernel source
+      - name: Ambil stock_boot.img dari Catbox
+        run: |
+          BOOT_URL="https://files.catbox.moe/epojh0.img"
+          wget -q -O stock_boot.img "$BOOT_URL"
+          test -s stock_boot.img || { echo "stock_boot.img kosong / link mati"; exit 1; }
+          ls -lh stock_boot.img
+
+      - name: Cari source kernel penuh
         run: |
           KDIR=""
-
-          # Cari root kernel Linux yang benar
-          while IFS= read -r mf; do
-            d=$(dirname "$mf")
-            if [ -f "$d/scripts/kconfig/Makefile" ] && grep -q "^VERSION =" "$d/Makefile"; then
-              KDIR="$d"
-              break
-            fi
-          done < <(find . -maxdepth 5 -name "Makefile" 2>/dev/null)
-
-          # Kalau repo ini bukan source kernel penuh, clone source KernelSU-Next X669C
-          if [ -z "$KDIR" ]; then
-            echo "Root kernel tidak ditemukan di repo ini. Clone source kernel..."
-            git clone --depth=1 https://github.com/InnovaTexProject/kernel-kernelsu-next-infinix-x669c.git ksrc || true
-            if [ -f "ksrc/scripts/kconfig/Makefile" ] && grep -q "^VERSION =" "ksrc/Makefile"; then
-              KDIR="ksrc"
-            else
+          if [ -f Makefile ] && [ -f scripts/kconfig/Makefile ] && grep -q "^VERSION =" Makefile; then
+            KDIR="."
+            echo "Repo ini full kernel source"
+          else
+            for url in \
+              "https://github.com/SydikLabs/kernel-kernelsu-next-x669c.git" \
+              "https://github.com/InnovaTexProject/kernel-kernelsu-next-infinix-x669c.git" \
+              "https://github.com/InnovaTexProject/kernel-source-infinix-x669c.git"
+            do
+              echo "Coba clone $url"
               rm -rf ksrc
-              git clone --depth=1 https://github.com/InnovaTexProject/kernel-source-infinix-x669c.git ksrc
-              KDIR="ksrc"
-            fi
+              if git clone --depth=1 "$url" ksrc; then
+                if [ -f ksrc/Makefile ] && [ -f ksrc/scripts/kconfig/Makefile ]; then
+                  KDIR="ksrc"
+                  echo "Pakai $url"
+                  break
+                fi
+              fi
+            done
           fi
 
-          if [ ! -f "$KDIR/scripts/kconfig/Makefile" ]; then
-            echo "Gagal menemukan source kernel Linux yang valid."
-            exit 1
-          fi
-
+          test -n "$KDIR" || { echo "Source kernel penuh tidak ditemukan"; exit 1; }
           echo "KDIR=$KDIR" >> "$GITHUB_ENV"
-          echo "Kernel root: $KDIR"
-          ls -la "$KDIR" | head -n 30
 
-      - name: Prepare .config
+      - name: Siapkan .config + NetHunter
         run: |
           cd "$KDIR"
 
-          CFG=$(find .. -maxdepth 4 -name "x669c-4.19.325.config" -o -name "*x669c*.config" 2>/dev/null | head -n 1)
-
-          if [ -n "$CFG" ]; then
-            echo "Pakai config: $CFG"
-            cp "$CFG" .config
+          if [ -f x669c-4.19.325.config ]; then
+            cp x669c-4.19.325.config .config
+          elif ls arch/arm64/configs/*x669c* >/dev/null 2>&1; then
+            DEF=$(basename $(ls arch/arm64/configs/*x669c* | head -n 1))
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "$DEF"
           elif [ -f arch/arm64/configs/boratf_defconfig ]; then
-            echo "Pakai boratf_defconfig"
             make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- boratf_defconfig
           else
-            DEF=$(ls arch/arm64/configs/*x669c* 2>/dev/null | head -n 1 || ls arch/arm64/configs/*defconfig | head -n 1)
-            echo "Pakai defconfig: $DEF"
-            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "$(basename "$DEF")"
+            echo "Config kernel tidak ditemukan"; exit 1
           fi
+
+          chmod +x scripts/config 2>/dev/null || true
+          scripts/config --file .config \
+            --enable SYSVIPC \
+            --enable USB_CONFIGFS \
+            --enable USB_CONFIGFS_F_HID \
+            --enable USB_CONFIGFS_MASS_STORAGE \
+            --enable USB_CONFIGFS_RNDIS \
+            --enable USB_CONFIGFS_ECM \
+            --enable MAC80211 \
+            --enable MAC80211_RC_MINSTREL \
+            --enable CFG80211 \
+            --enable ATH9K_HTC \
+            --enable RT2800USB \
+            --enable MT7601U \
+            --enable RTL8187 \
+            --enable TUN \
+            --enable BPF_JIT \
+            --enable OVERLAY_FS \
+            --disable GCC_PLUGINS \
+            --disable MODULE_SIG \
+            --disable SYSTEM_TRUSTED_KEYS \
+            --disable SYSTEM_REVOCATION_KEYS \
+            --disable DEBUG_INFO_BTF || true
 
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
-          if [ -f scripts/config ]; then
-            chmod +x scripts/config
-            scripts/config --file .config \
-              --enable CONFIG_SYSVIPC \
-              --enable CONFIG_USB_CONFIGFS \
-              --enable CONFIG_USB_CONFIGFS_F_HID \
-              --enable CONFIG_USB_CONFIGFS_MASS_STORAGE \
-              --enable CONFIG_MAC80211 \
-              --enable CONFIG_CFG80211 \
-              --enable CONFIG_ATH9K_HTC \
-              --enable CONFIG_RT2800USB \
-              --enable CONFIG_MT7601U \
-              --enable CONFIG_RTL8187 || true
-            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
-          fi
-
-      - name: Build kernel
+      - name: Compile kernel
         run: |
           cd "$KDIR"
           export ARCH=arm64
@@ -99,40 +103,65 @@ jobs:
           export CROSS_COMPILE=aarch64-linux-gnu-
           export KBUILD_BUILD_USER="github"
           export KBUILD_BUILD_HOST="actions"
-          export KCFLAGS="-Wno-error -fcommon"
-          export HOSTCFLAGS="-fcommon"
 
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
+          KFLAGS="-Wno-error -fcommon -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread -Wno-format-truncation"
 
-          ls -la arch/arm64/boot/
-
-      - name: Package AnyKernel3
-        run: |
-          cd "$KDIR"
-
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ../ak3
-          rm -rf ../ak3/.git
-
-          if [ -f arch/arm64/boot/Image.gz-dtb ]; then
-            cp arch/arm64/boot/Image.gz-dtb ../ak3/Image.gz-dtb
-            echo "Pakai Image.gz-dtb"
+          if make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) KCFLAGS="$KFLAGS" HOSTCFLAGS="-fcommon" Image.gz-dtb; then
+            echo ">>> Sukses Image.gz-dtb"
+          elif make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) KCFLAGS="$KFLAGS" HOSTCFLAGS="-fcommon" Image.gz; then
+            echo ">>> Sukses Image.gz"
           else
-            gzip -c arch/arm64/boot/Image > ../ak3/Image.gz
-            echo "Pakai Image.gz"
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) KCFLAGS="$KFLAGS" HOSTCFLAGS="-fcommon" Image
+            echo ">>> Sukses Image"
           fi
 
-          sed -i 's/^block=.*/block=boot;/' ../ak3/anykernel.sh
-          sed -i 's/^is_slot_device=.*/is_slot_device=1;/' ../ak3/anykernel.sh
-          sed -i 's/^supported.versions=.*/supported.versions=10 - 13/' ../ak3/anykernel.sh || true
+          ls -lh arch/arm64/boot/Image*
 
-          cd ../ak3
-          zip -r9 ../AnyKernel3-X669C.zip *
+      - name: Ambil magiskboot
+        run: |
+          wget -q https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk
+          unzip -o Magisk-v27.0.apk 'lib/x86_64/libmagiskboot.so'
+          mv lib/x86_64/libmagiskboot.so magiskboot
+          chmod +x magiskboot
 
-      - name: Upload artifacts
+      - name: Repack new_boot.img
+        run: |
+          ./magiskboot unpack stock_boot.img
+
+          IS_GZIP=0
+          if [ -f kernel ] && [ "$(head -c 2 kernel | od -An -tx1 | tr -d ' ')" = "1f8b" ]; then
+            IS_GZIP=1
+          fi
+          HAS_DTB=0
+          [ -f dtb ] && HAS_DTB=1
+
+          KOUT="$KDIR/arch/arm64/boot"
+          if [ "$IS_GZIP" = "1" ]; then
+            if [ "$HAS_DTB" = "1" ]; then
+              if [ -f "$KOUT/Image.gz" ]; then
+                cp "$KOUT/Image.gz" kernel
+              else
+                gzip -c "$KOUT/Image" > kernel
+              fi
+            else
+              if [ -f "$KOUT/Image.gz-dtb" ]; then
+                cp "$KOUT/Image.gz-dtb" kernel
+              elif [ -f "$KOUT/Image.gz" ]; then
+                cp "$KOUT/Image.gz" kernel
+              else
+                gzip -c "$KOUT/Image" > kernel
+              fi
+            fi
+          else
+            cp "$KOUT/Image" kernel
+          fi
+
+          ./magiskboot repack stock_boot.img new_boot.img
+          ls -lh new_boot.img
+
+      - name: Upload new_boot.img
         uses: actions/upload-artifact@v4
         with:
-          name: Kernel-X669C-KernelSU-Next
-          path: |
-            ksrc/arch/arm64/boot/Image*
-            AnyKernel3-X669C.zip
-          if-no-files-found: warn
+          name: X669C-NetHunter-KSU-BootImg
+          path: new_boot.img
+          if-no-files-found: error
