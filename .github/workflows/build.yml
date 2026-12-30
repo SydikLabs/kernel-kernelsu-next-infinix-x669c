@@ -1,0 +1,48 @@
+name: Build X669C Kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git gnupg gperf lib32z1-dev libelf-dev liblz4-tool libssl-dev \
+            libxml2 libxml2-utils lzop pngcrush rsync schedtool squashfs-tools \
+            xsltproc zip zlib1g-dev python3 device-tree-compiler \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+      - name: Build kernel
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export KBUILD_BUILD_USER="github"
+          export KBUILD_BUILD_HOST="actions"
+          make boratf_defconfig
+          make -j$(nproc) KCFLAGS="-Wno-error -fcommon" HOSTCFLAGS="-fcommon" Image.gz
+
+      - name: Package AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cp arch/arm64/boot/Image.gz ak3/Image.gz
+          sed -i 's/^block=.*/block=boot;/' ak3/anykernel.sh
+          sed -i 's/^is_slot_device=.*/is_slot_device=1;/' ak3/anykernel.sh
+          cd ak3
+          zip -r9 ../AnyKernel3-X669C-KernelSU-Next.zip *
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernel-X669C-KernelSU-Next
+          path: |
+            arch/arm64/boot/Image.gz
+            AnyKernel3-X669C-KernelSU-Next.zip
