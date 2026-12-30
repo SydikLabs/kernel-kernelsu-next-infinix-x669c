@@ -27,7 +27,12 @@ jobs:
           export CROSS_COMPILE=aarch64-linux-gnu-
           export KBUILD_BUILD_USER="github"
           export KBUILD_BUILD_HOST="actions"
-          make boratf_defconfig
+
+          CFG=$(find . -maxdepth 3 -name "x669c-4.19.325.config" | head -n 1)
+          echo "Config ditemukan di: $CFG"
+          cp "$CFG" .config
+
+          make olddefconfig
           make -j$(nproc) KCFLAGS="-Wno-error -fcommon" HOSTCFLAGS="-fcommon" Image.gz
 
       - name: Package AnyKernel3
