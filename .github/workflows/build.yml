@@ -7,7 +7,7 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout kernel source
+      - name: Checkout repo
         uses: actions/checkout@v4
 
       - name: Install dependencies
@@ -20,30 +20,80 @@ jobs:
             python3 device-tree-compiler gcc-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu
 
-      - name: Show repo contents (debug)
+      - name: Locate or clone kernel source
         run: |
-          echo "=== Root ==="
-          ls -la
-          echo "=== arch/arm64/configs ==="
-          ls -la arch/arm64/configs/ 2>/dev/null || echo "tidak ada"
-          echo "=== scripts/kconfig ==="
-          ls scripts/kconfig/ 2>/dev/null | head -n 30
-          echo "=== .config existing ==="
-          ls -la .config 2>/dev/null || echo "tidak ada"
+          KDIR=""
+
+          # Cari root kernel Linux yang benar
+          while IFS= read -r mf; do
+            d=$(dirname "$mf")
+            if [ -f "$d/scripts/kconfig/Makefile" ] && grep -q "^VERSION =" "$d/Makefile"; then
+              KDIR="$d"
+              break
+            fi
+          done < <(find . -maxdepth 5 -name "Makefile" 2>/dev/null)
+
+          # Kalau repo ini bukan source kernel penuh, clone source KernelSU-Next X669C
+          if [ -z "$KDIR" ]; then
+            echo "Root kernel tidak ditemukan di repo ini. Clone source kernel..."
+            git clone --depth=1 https://github.com/InnovaTexProject/kernel-kernelsu-next-infinix-x669c.git ksrc || true
+            if [ -f "ksrc/scripts/kconfig/Makefile" ] && grep -q "^VERSION =" "ksrc/Makefile"; then
+              KDIR="ksrc"
+            else
+              rm -rf ksrc
+              git clone --depth=1 https://github.com/InnovaTexProject/kernel-source-infinix-x669c.git ksrc
+              KDIR="ksrc"
+            fi
+          fi
+
+          if [ ! -f "$KDIR/scripts/kconfig/Makefile" ]; then
+            echo "Gagal menemukan source kernel Linux yang valid."
+            exit 1
+          fi
+
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+          echo "Kernel root: $KDIR"
+          ls -la "$KDIR" | head -n 30
 
       - name: Prepare .config
         run: |
-          CFG=$(find . -maxdepth 4 -name "x669c-4.19.325.config" | head -n 1)
-          if [ -z "$CFG" ]; then
-            echo "Config x669c-4.19.325.config tidak ditemukan!"
-            exit 1
+          cd "$KDIR"
+
+          CFG=$(find .. -maxdepth 4 -name "x669c-4.19.325.config" -o -name "*x669c*.config" 2>/dev/null | head -n 1)
+
+          if [ -n "$CFG" ]; then
+            echo "Pakai config: $CFG"
+            cp "$CFG" .config
+          elif [ -f arch/arm64/configs/boratf_defconfig ]; then
+            echo "Pakai boratf_defconfig"
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- boratf_defconfig
+          else
+            DEF=$(ls arch/arm64/configs/*x669c* 2>/dev/null | head -n 1 || ls arch/arm64/configs/*defconfig | head -n 1)
+            echo "Pakai defconfig: $DEF"
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "$(basename "$DEF")"
           fi
-          echo "Pakai config: $CFG"
-          cp "$CFG" .config
-          echo "Baris .config: $(wc -l < .config)"
+
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+
+          if [ -f scripts/config ]; then
+            chmod +x scripts/config
+            scripts/config --file .config \
+              --enable CONFIG_SYSVIPC \
+              --enable CONFIG_USB_CONFIGFS \
+              --enable CONFIG_USB_CONFIGFS_F_HID \
+              --enable CONFIG_USB_CONFIGFS_MASS_STORAGE \
+              --enable CONFIG_MAC80211 \
+              --enable CONFIG_CFG80211 \
+              --enable CONFIG_ATH9K_HTC \
+              --enable CONFIG_RT2800USB \
+              --enable CONFIG_MT7601U \
+              --enable CONFIG_RTL8187 || true
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          fi
 
       - name: Build kernel
         run: |
+          cd "$KDIR"
           export ARCH=arm64
           export SUBARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
@@ -52,60 +102,30 @@ jobs:
           export KCFLAGS="-Wno-error -fcommon"
           export HOSTCFLAGS="-fcommon"
 
-          # Coba olddefconfig, tapi jangan gagal kalau target tidak ada
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig || \
-            echo ">>> olddefconfig tidak tersedia, lanjut pakai .config apa adanya"
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image
 
-          # Coba target Image.gz-dtb dulu (umum untuk MTK), fallback ke Image.gz
-          echo ">>> Mencoba build Image.gz-dtb"
-          if make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz-dtb; then
-            echo ">>> Berhasil Image.gz-dtb"
-          else
-            echo ">>> Image.gz-dtb gagal, coba Image.gz"
-            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz
-          fi
-
-          echo "=== Output kernel ==="
-          ls -la arch/arm64/boot/Image* 2>/dev/null || true
+          ls -la arch/arm64/boot/
 
       - name: Package AnyKernel3
         run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
-          rm -rf ak3/.git
+          cd "$KDIR"
 
-          # Cari output kernel
-          KERNEL_IMG=""
-          for f in arch/arm64/boot/Image.gz-dtb arch/arm64/boot/Image.gz arch/arm64/boot/Image; do
-            if [ -f "$f" ]; then
-              KERNEL_IMG="$f"
-              break
-            fi
-          done
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ../ak3
+          rm -rf ../ak3/.git
 
-          if [ -z "$KERNEL_IMG" ]; then
-            echo "Tidak ada output kernel yang ditemukan!"
-            exit 1
+          if [ -f arch/arm64/boot/Image.gz-dtb ]; then
+            cp arch/arm64/boot/Image.gz-dtb ../ak3/Image.gz-dtb
+            echo "Pakai Image.gz-dtb"
+          else
+            gzip -c arch/arm64/boot/Image > ../ak3/Image.gz
+            echo "Pakai Image.gz"
           fi
-          echo "Kernel image: $KERNEL_IMG"
 
-          case "$KERNEL_IMG" in
-            *Image.gz-dtb)
-              cp "$KERNEL_IMG" ak3/Image.gz-dtb
-              ;;
-            *Image.gz)
-              cp "$KERNEL_IMG" ak3/Image.gz
-              ;;
-            *Image)
-              gzip -c "$KERNEL_IMG" > ak3/Image.gz
-              ;;
-          esac
+          sed -i 's/^block=.*/block=boot;/' ../ak3/anykernel.sh
+          sed -i 's/^is_slot_device=.*/is_slot_device=1;/' ../ak3/anykernel.sh
+          sed -i 's/^supported.versions=.*/supported.versions=10 - 13/' ../ak3/anykernel.sh || true
 
-          # Sesuaikan anykernel.sh untuk X669C (A/B, boot)
-          sed -i 's/^block=.*/block=boot;/' ak3/anykernel.sh
-          sed -i 's/^is_slot_device=.*/is_slot_device=1;/' ak3/anykernel.sh
-          sed -i 's/^supported.versions=.*/supported.versions=10 - 13/' ak3/anykernel.sh || true
-
-          cd ak3
+          cd ../ak3
           zip -r9 ../AnyKernel3-X669C.zip *
 
       - name: Upload artifacts
@@ -113,6 +133,6 @@ jobs:
         with:
           name: Kernel-X669C-KernelSU-Next
           path: |
-            arch/arm64/boot/Image*
+            ksrc/arch/arm64/boot/Image*
             AnyKernel3-X669C.zip
           if-no-files-found: warn
