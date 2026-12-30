@@ -34,34 +34,49 @@ jobs:
           test -f ksrc/Makefile || { echo "ksrc/Makefile tidak ada"; exit 1; }
           test -d ksrc/arch/arm64 || { echo "ksrc/arch/arm64 tidak ada"; exit 1; }
 
-      - name: Lengkapi scripts dari vanilla Linux 4.19.325
+      - name: Cek & lengkapi file inti yang hilang dari vanilla 4.19.325
         run: |
           cd ksrc
 
-          if [ ! -f scripts/kconfig/Makefile ]; then
-            echo "scripts tidak ada, ambil dari vanilla 4.19.325..."
+          MISSING=()
+          [ -f scripts/kconfig/Makefile ] || MISSING+=(scripts)
+          [ -f arch/arm64/Makefile ] || MISSING+=(arch/arm64/Makefile)
+
+          if [ ${#MISSING[@]} -gt 0 ]; then
+            echo "File hilang: ${MISSING[*]}"
             cd ..
             wget -q https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.19.325.tar.xz
-            tar -xf linux-4.19.325.tar.xz linux-4.19.325/scripts
-            rm -rf ksrc/scripts
-            cp -a linux-4.19.325/scripts ksrc/scripts
+            tar -xf linux-4.19.325.tar.xz linux-4.19.325/scripts linux-4.19.325/arch/arm64/Makefile linux-4.19.325/arch/arm64/kernel 2>/dev/null || \
+            tar -xf linux-4.19.325.tar.xz linux-4.19.325/scripts linux-4.19.325/arch/arm64
+
+            if [ ! -f ksrc/scripts/kconfig/Makefile ]; then
+              rm -rf ksrc/scripts
+              cp -a linux-4.19.325/scripts ksrc/scripts
+            fi
+
+            if [ ! -f ksrc/arch/arm64/Makefile ]; then
+              cp -a linux-4.19.325/arch/arm64/Makefile ksrc/arch/arm64/Makefile
+              echo "arch/arm64/Makefile disalin dari vanilla"
+            fi
+
             [ -f ksrc/Kbuild ] || cp linux-4.19.325/Kbuild ksrc/ || true
             [ -f ksrc/Kconfig ] || cp linux-4.19.325/Kconfig ksrc/ || true
+
             rm -f linux-4.19.325.tar.xz
             rm -rf linux-4.19.325
             cd ksrc
           else
-            echo "scripts sudah ada"
+            echo "scripts dan arch/arm64/Makefile sudah ada"
           fi
 
+          echo "=== arch/arm64/Makefile ==="
+          head -n 30 arch/arm64/Makefile
           chmod +x scripts/config 2>/dev/null || true
-          ls -la scripts/kconfig/Makefile
 
       - name: Patch Kconfig (putus recursive dependency)
         run: |
           cd ksrc
 
-          # 1. Minimal gcc-plugins Kconfig, buang STRUCTLEAK/RANDSTRUCT/LATENT_ENTROPY
           cat > scripts/gcc-plugins/Kconfig <<'EOF'
           config HAVE_GCC_PLUGINS
               bool
@@ -72,7 +87,6 @@ jobs:
               default n
           EOF
 
-          # 2. Hapus semua blok config GCC_PLUGIN_* di security/Kconfig.hardening
           python3 - <<'PY'
           import re
           p = "security/Kconfig.hardening"
@@ -81,48 +95,32 @@ jobs:
           except FileNotFoundError:
               print("security/Kconfig.hardening tidak ada")
               raise SystemExit(0)
-
           out = []
           in_gcc_block = False
           for line in lines:
               stripped = line.strip()
               if re.match(r'^(menu)?config\s+\w*GCC_PLUGIN\w*', stripped):
                   in_gcc_block = True
-                  out.append("# " + line)
-                  continue
+                  out.append("# " + line); continue
               if in_gcc_block:
-                  # blok config berlanjut selama baris kosong atau indentasi
                   if stripped == "" or line[:1] in (" ", "\t"):
-                      out.append("# " + line if stripped else line)
-                      continue
-                  else:
-                      in_gcc_block = False
-              if "GCC_PLUGIN" in line:
-                  out.append("# " + line)
-              else:
-                  out.append(line)
-
+                      out.append("# " + line if stripped else line); continue
+                  in_gcc_block = False
+              out.append("# " + line if "GCC_PLUGIN" in line else line)
           open(p, "w").writelines(out)
-          print("security/Kconfig.hardening sudah dipatch")
+          print("security/Kconfig.hardening dipatch")
           PY
-
-          echo "=== Sisa referensi GCC_PLUGIN ==="
-          grep -rn "GCC_PLUGIN_STRUCTLEAK" security/Kconfig.hardening scripts/gcc-plugins/Kconfig || true
 
       - name: Siapkan .config + NetHunter
         run: |
           cd ksrc
-
           CFG=$(find "$GITHUB_WORKSPACE" -maxdepth 3 -name "x669c-4.19.325.config" | head -n 1)
           test -n "$CFG" || { echo "x669c-4.19.325.config tidak ditemukan"; exit 1; }
           echo "Pakai config: $CFG"
 
-          mkdir -p out
-          cp "$CFG" out/.config
+          cp "$CFG" .config
 
-          make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" olddefconfig
-
-          ./scripts/config --file out/.config \
+          ./scripts/config --file .config \
             --enable SYSVIPC \
             --enable USB_CONFIGFS \
             --enable USB_CONFIGFS_F_HID \
@@ -142,123 +140,56 @@ jobs:
             --disable GCC_PLUGINS \
             --disable MODULE_SIG \
             --disable MODULE_SIG_ALL \
-            --disable SYSTEM_TRUSTED_KEYRING \
             --set-str SYSTEM_TRUSTED_KEYS "" \
             --set-str SYSTEM_REVOCATION_KEYS "" \
             --disable DEBUG_INFO_BTF \
-            --disable DEBUG_INFO \
-            --disable GDB_SCRIPTS \
-            --disable KASAN \
-            --disable KCSAN \
-            --disable UBSAN || true
+            --disable DEBUG_INFO || true
 
-          make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" olddefconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" olddefconfig
+          cp .config ../prepared.config
 
-          cp out/.config ../prepared.config
-
-      - name: Compile kernel (GCC dulu, fallback Clang)
+      - name: Compile kernel (multi-attempt, in-tree)
         run: |
           cd ksrc
           export ARCH=arm64
           export SUBARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
           export KBUILD_BUILD_USER=github
           export KBUILD_BUILD_HOST=actions
 
-          GCC_KFLAGS="-Wno-error -fcommon -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread -Wno-format-truncation -Wno-unused-but-set-variable -Wno-maybe-uninitialized -Wno-restrict -Wno-zero-length-bounds -Wno-format-overflow -Wno-use-after-free -Wno-address-of-packed-member"
+          KFLAGS="-Wno-error -fcommon -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread -Wno-format-truncation -Wno-unused-but-set-variable -Wno-maybe-uninitialized -Wno-restrict -Wno-zero-length-bounds -Wno-format-overflow -Wno-use-after-free -Wno-address-of-packed-member"
 
-          build_gcc() {
-            local log=/tmp/build_gcc.log
-            rm -rf out && mkdir -p out && cp ../prepared.config out/.config
-            make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" olddefconfig > "$log" 2>&1 || { tail -n 80 "$log"; return 1; }
-
-            for tgt in Image.gz-dtb Image.gz Image; do
-              echo ">>> GCC target: $tgt" >> "$log"
-              if make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" \
-                   -j$(nproc) KCFLAGS="$GCC_KFLAGS" "$tgt" >> "$log" 2>&1; then
-                echo "$tgt" > /tmp/target.txt
-                echo "GCC" > /tmp/compiler.txt
-                return 0
-              fi
-              if ! tail -n 40 "$log" | grep -q "No rule to make target"; then
-                echo "=== GCC build error ==="
-                tail -n 150 "$log"
-                return 1
-              fi
-            done
-            return 1
-          }
-
-          build_clang() {
-            local log=/tmp/build_clang.log
-            rm -rf out && mkdir -p out && cp ../prepared.config out/.config
-
-            export CC=clang
-            export LD=ld.lld
-            export AR=llvm-ar
-            export NM=llvm-nm
-            export OBJCOPY=llvm-objcopy
-            export OBJDUMP=llvm-objdump
-            export STRIP=llvm-strip
-            export CLANG_TRIPLE=aarch64-linux-gnu-
-            export HOSTCC=clang
-            export HOSTCXX=clang++
-
-            CLANG_KFLAGS="-Wno-error -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread -Wno-format-truncation -Wno-unused-but-set-variable -Wno-maybe-uninitialized -Wno-restrict -Wno-zero-length-bounds -Wno-format-overflow -Wno-use-after-free -Wno-address-of-packed-member -Wno-unknown-warning-option -Wno-unused-variable -Wno-unused-function -Wno-unused-label -Wno-pointer-sign"
-
-            make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" olddefconfig > "$log" 2>&1 || { tail -n 80 "$log"; return 1; }
-
-            for tgt in Image.gz-dtb Image.gz Image; do
-              echo ">>> Clang target: $tgt" >> "$log"
-              if make O=out ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" \
-                   -j$(nproc) KCFLAGS="$CLANG_KFLAGS" "$tgt" >> "$log" 2>&1; then
-                echo "$tgt" > /tmp/target.txt
-                echo "Clang" > /tmp/compiler.txt
-                return 0
-              fi
-              if ! tail -n 40 "$log" | grep -q "No rule to make target"; then
-                echo "=== Clang build error ==="
-                tail -n 150 "$log"
-                return 1
-              fi
-            done
-            return 1
-          }
-
-          if ! build_gcc; then
-            echo "GCC gagal, fallback ke Clang..."
-            if ! build_clang; then
-              echo "GCC dan Clang sama-sama gagal"
-              exit 1
+          for tgt in Image.gz Image; do
+            echo ">>> Coba target: $tgt"
+            if make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" \
+                 -j$(nproc) KCFLAGS="$KFLAGS" "$tgt"; then
+              echo ">>> SUKSES: $tgt"
+              echo "$tgt" > /tmp/target.txt
+              exit 0
             fi
-          fi
+          done
 
-          echo "Compiler: $(cat /tmp/compiler.txt)"
-          echo "Target: $(cat /tmp/target.txt)"
-          ls -lh out/arch/arm64/boot/Image*
+          echo ">>> Semua target gagal"
+          exit 1
 
       - name: Repack new_boot.img
         run: |
           cd ksrc
-
           wget -q https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk
           unzip -o Magisk-v27.0.apk 'lib/x86_64/libmagiskboot.so'
           mv lib/x86_64/libmagiskboot.so ../magiskboot
           chmod +x ../magiskboot
-
           cd ..
+
           ./magiskboot unpack stock_boot.img
 
-          KOUT="ksrc/out/arch/arm64/boot"
-          TARGET=$(cat /tmp/target.txt)
-
-          if [ "$TARGET" = "Image.gz-dtb" ] && [ -f "$KOUT/Image.gz-dtb" ]; then
-            cp "$KOUT/Image.gz-dtb" kernel
-          elif [ -f "$KOUT/Image.gz" ]; then
+          KOUT="ksrc/arch/arm64/boot"
+          if [ -f "$KOUT/Image.gz" ]; then
             cp "$KOUT/Image.gz" kernel
           elif [ -f "$KOUT/Image" ]; then
             gzip -c "$KOUT/Image" > kernel
           else
-            echo "Output kernel tidak ditemukan"
+            echo "Output kernel tidak ada di $KOUT"
             ls -lh "$KOUT" || true
             exit 1
           fi
