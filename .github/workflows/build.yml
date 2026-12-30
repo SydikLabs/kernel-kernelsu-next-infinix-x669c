@@ -14,11 +14,33 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-          bc bison build-essential ccache curl flex git gnupg gperf \
-          libelf-dev liblz4-tool libssl-dev libxml2 libxml2-utils lzop \
-          pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
-          python3 device-tree-compiler gcc-aarch64-linux-gnu \
-          binutils-aarch64-linux-gnu
+            bc bison build-essential ccache curl flex git gnupg gperf \
+            libelf-dev liblz4-tool libssl-dev libxml2 libxml2-utils lzop \
+            pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
+            python3 device-tree-compiler gcc-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu
+
+      - name: Show repo contents (debug)
+        run: |
+          echo "=== Root ==="
+          ls -la
+          echo "=== arch/arm64/configs ==="
+          ls -la arch/arm64/configs/ 2>/dev/null || echo "tidak ada"
+          echo "=== scripts/kconfig ==="
+          ls scripts/kconfig/ 2>/dev/null | head -n 30
+          echo "=== .config existing ==="
+          ls -la .config 2>/dev/null || echo "tidak ada"
+
+      - name: Prepare .config
+        run: |
+          CFG=$(find . -maxdepth 4 -name "x669c-4.19.325.config" | head -n 1)
+          if [ -z "$CFG" ]; then
+            echo "Config x669c-4.19.325.config tidak ditemukan!"
+            exit 1
+          fi
+          echo "Pakai config: $CFG"
+          cp "$CFG" .config
+          echo "Baris .config: $(wc -l < .config)"
 
       - name: Build kernel
         run: |
@@ -27,27 +49,70 @@ jobs:
           export CROSS_COMPILE=aarch64-linux-gnu-
           export KBUILD_BUILD_USER="github"
           export KBUILD_BUILD_HOST="actions"
+          export KCFLAGS="-Wno-error -fcommon"
+          export HOSTCFLAGS="-fcommon"
 
-          CFG=$(find . -maxdepth 3 -name "x669c-4.19.325.config" | head -n 1)
-          echo "Config ditemukan di: $CFG"
-          cp "$CFG" .config
+          # Coba olddefconfig, tapi jangan gagal kalau target tidak ada
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig || \
+            echo ">>> olddefconfig tidak tersedia, lanjut pakai .config apa adanya"
 
-          make olddefconfig
-          make -j$(nproc) KCFLAGS="-Wno-error -fcommon" HOSTCFLAGS="-fcommon" Image.gz
+          # Coba target Image.gz-dtb dulu (umum untuk MTK), fallback ke Image.gz
+          echo ">>> Mencoba build Image.gz-dtb"
+          if make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz-dtb; then
+            echo ">>> Berhasil Image.gz-dtb"
+          else
+            echo ">>> Image.gz-dtb gagal, coba Image.gz"
+            make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image.gz
+          fi
+
+          echo "=== Output kernel ==="
+          ls -la arch/arm64/boot/Image* 2>/dev/null || true
 
       - name: Package AnyKernel3
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
-          cp arch/arm64/boot/Image.gz ak3/Image.gz
+          rm -rf ak3/.git
+
+          # Cari output kernel
+          KERNEL_IMG=""
+          for f in arch/arm64/boot/Image.gz-dtb arch/arm64/boot/Image.gz arch/arm64/boot/Image; do
+            if [ -f "$f" ]; then
+              KERNEL_IMG="$f"
+              break
+            fi
+          done
+
+          if [ -z "$KERNEL_IMG" ]; then
+            echo "Tidak ada output kernel yang ditemukan!"
+            exit 1
+          fi
+          echo "Kernel image: $KERNEL_IMG"
+
+          case "$KERNEL_IMG" in
+            *Image.gz-dtb)
+              cp "$KERNEL_IMG" ak3/Image.gz-dtb
+              ;;
+            *Image.gz)
+              cp "$KERNEL_IMG" ak3/Image.gz
+              ;;
+            *Image)
+              gzip -c "$KERNEL_IMG" > ak3/Image.gz
+              ;;
+          esac
+
+          # Sesuaikan anykernel.sh untuk X669C (A/B, boot)
           sed -i 's/^block=.*/block=boot;/' ak3/anykernel.sh
           sed -i 's/^is_slot_device=.*/is_slot_device=1;/' ak3/anykernel.sh
-          cd ak3
-          zip -r9 ../AnyKernel3-X669C-KernelSU-Next.zip *
+          sed -i 's/^supported.versions=.*/supported.versions=10 - 13/' ak3/anykernel.sh || true
 
-      - name: Upload result
+          cd ak3
+          zip -r9 ../AnyKernel3-X669C.zip *
+
+      - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Kernel-X669C-KernelSU-Next
           path: |
-            arch/arm64/boot/Image.gz
-            AnyKernel3-X669C-KernelSU-Next.zip
+            arch/arm64/boot/Image*
+            AnyKernel3-X669C.zip
+          if-no-files-found: warn
