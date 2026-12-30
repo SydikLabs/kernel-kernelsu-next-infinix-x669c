@@ -1,5 +1,4 @@
-name: Build X669C NetHunter BootImg
-
+name: Build X669C Kernel
 on:
   workflow_dispatch:
 
@@ -7,199 +6,63 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
-      - name: Checkout current repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            bc bison build-essential ccache curl flex git gnupg gperf unzip p7zip-full \
-            libelf-dev liblz4-tool libssl-dev libxml2 libxml2-utils lzop \
-            pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
-            python3 device-tree-compiler gcc-aarch64-linux-gnu \
-            binutils-aarch64-linux-gnu clang lld llvm
+          sudo apt-get install -y bc bison build-essential flex git libssl-dev libelf-dev zip unzip wget python3 gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu clang lld llvm rsync
 
-      - name: Ambil stock_boot.img
+      - name: Download stock boot
         run: |
-          BOOT_URL="https://files.catbox.moe/epojh0.img"
-          wget -q -O stock_boot.img "$BOOT_URL"
-          test -s stock_boot.img || { echo "stock_boot.img kosong"; exit 1; }
-          ls -lh stock_boot.img
+          wget -q -O stock_boot.img "https://files.catbox.moe/epojh0.img"
+          test -s stock_boot.img
 
-      - name: Clone kernel source X669C
+      - name: Clone kernel source
         run: |
-          rm -rf ksrc
           git clone --depth=1 https://github.com/InnovaTexProject/kernel-source-infinix-x669c.git ksrc
-          test -f ksrc/Makefile || { echo "ksrc/Makefile tidak ada"; exit 1; }
-          test -d ksrc/arch/arm64 || { echo "ksrc/arch/arm64 tidak ada"; exit 1; }
 
-      - name: Cek & lengkapi file inti yang hilang dari vanilla 4.19.325
+      - name: Fill missing vanilla files
+        run: |
+          wget -q https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.19.325.tar.xz
+          tar -xf linux-4.19.325.tar.xz
+          rsync -a --ignore-existing linux-4.19.325/ ksrc/
+          rm -rf linux-4.19.325 linux-4.19.325.tar.xz
+
+      - name: Patch Kconfig
         run: |
           cd ksrc
+          printf 'config HAVE_GCC_PLUGINS\n\tbool\nconfig GCC_PLUGINS\n\tbool\n\tdefault n\n' > scripts/gcc-plugins/Kconfig
+          sed -i '/GCC_PLUGIN_STRUCTLEAK/d' security/Kconfig.hardening || true
 
-          MISSING=()
-          [ -f scripts/kconfig/Makefile ] || MISSING+=(scripts)
-          [ -f arch/arm64/Makefile ] || MISSING+=(arch/arm64/Makefile)
-
-          if [ ${#MISSING[@]} -gt 0 ]; then
-            echo "File hilang: ${MISSING[*]}"
-            cd ..
-            wget -q https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.19.325.tar.xz
-            tar -xf linux-4.19.325.tar.xz linux-4.19.325/scripts linux-4.19.325/arch/arm64/Makefile linux-4.19.325/arch/arm64/kernel 2>/dev/null || \
-            tar -xf linux-4.19.325.tar.xz linux-4.19.325/scripts linux-4.19.325/arch/arm64
-
-            if [ ! -f ksrc/scripts/kconfig/Makefile ]; then
-              rm -rf ksrc/scripts
-              cp -a linux-4.19.325/scripts ksrc/scripts
-            fi
-
-            if [ ! -f ksrc/arch/arm64/Makefile ]; then
-              cp -a linux-4.19.325/arch/arm64/Makefile ksrc/arch/arm64/Makefile
-              echo "arch/arm64/Makefile disalin dari vanilla"
-            fi
-
-            [ -f ksrc/Kbuild ] || cp linux-4.19.325/Kbuild ksrc/ || true
-            [ -f ksrc/Kconfig ] || cp linux-4.19.325/Kconfig ksrc/ || true
-
-            rm -f linux-4.19.325.tar.xz
-            rm -rf linux-4.19.325
-            cd ksrc
-          else
-            echo "scripts dan arch/arm64/Makefile sudah ada"
-          fi
-
-          echo "=== arch/arm64/Makefile ==="
-          head -n 30 arch/arm64/Makefile
-          chmod +x scripts/config 2>/dev/null || true
-
-      - name: Patch Kconfig (putus recursive dependency)
+      - name: Prepare config
         run: |
           cd ksrc
-
-          cat > scripts/gcc-plugins/Kconfig <<'EOF'
-          config HAVE_GCC_PLUGINS
-              bool
-
-          config GCC_PLUGINS
-              bool "GCC plugins"
-              depends on HAVE_GCC_PLUGINS
-              default n
-          EOF
-
-          python3 - <<'PY'
-          import re
-          p = "security/Kconfig.hardening"
-          try:
-              lines = open(p, "r", errors="ignore").readlines()
-          except FileNotFoundError:
-              print("security/Kconfig.hardening tidak ada")
-              raise SystemExit(0)
-          out = []
-          in_gcc_block = False
-          for line in lines:
-              stripped = line.strip()
-              if re.match(r'^(menu)?config\s+\w*GCC_PLUGIN\w*', stripped):
-                  in_gcc_block = True
-                  out.append("# " + line); continue
-              if in_gcc_block:
-                  if stripped == "" or line[:1] in (" ", "\t"):
-                      out.append("# " + line if stripped else line); continue
-                  in_gcc_block = False
-              out.append("# " + line if "GCC_PLUGIN" in line else line)
-          open(p, "w").writelines(out)
-          print("security/Kconfig.hardening dipatch")
-          PY
-
-      - name: Siapkan .config + NetHunter
-        run: |
-          cd ksrc
-          CFG=$(find "$GITHUB_WORKSPACE" -maxdepth 3 -name "x669c-4.19.325.config" | head -n 1)
-          test -n "$CFG" || { echo "x669c-4.19.325.config tidak ditemukan"; exit 1; }
-          echo "Pakai config: $CFG"
-
+          CFG=$(find .. -name "x669c-4.19.325.config" | head -n 1)
           cp "$CFG" .config
+          ./scripts/config --file .config --enable SYSVIPC --enable USB_CONFIGFS --enable USB_CONFIGFS_F_HID --enable MAC80211 --enable ATH9K_HTC --enable RT2800USB --enable TUN --disable GCC_PLUGINS --disable MODULE_SIG --disable DEBUG_INFO || true
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
 
-          ./scripts/config --file .config \
-            --enable SYSVIPC \
-            --enable USB_CONFIGFS \
-            --enable USB_CONFIGFS_F_HID \
-            --enable USB_CONFIGFS_MASS_STORAGE \
-            --enable USB_CONFIGFS_RNDIS \
-            --enable USB_CONFIGFS_ECM \
-            --enable MAC80211 \
-            --enable MAC80211_RC_MINSTREL \
-            --enable CFG80211 \
-            --enable ATH9K_HTC \
-            --enable RT2800USB \
-            --enable MT7601U \
-            --enable RTL8187 \
-            --enable TUN \
-            --enable BPF_JIT \
-            --enable OVERLAY_FS \
-            --disable GCC_PLUGINS \
-            --disable MODULE_SIG \
-            --disable MODULE_SIG_ALL \
-            --set-str SYSTEM_TRUSTED_KEYS "" \
-            --set-str SYSTEM_REVOCATION_KEYS "" \
-            --disable DEBUG_INFO_BTF \
-            --disable DEBUG_INFO || true
-
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" olddefconfig
-          cp .config ../prepared.config
-
-      - name: Compile kernel (multi-attempt, in-tree)
+      - name: Compile kernel
         run: |
           cd ksrc
           export ARCH=arm64
           export SUBARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
-          export KBUILD_BUILD_USER=github
-          export KBUILD_BUILD_HOST=actions
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j4 KCFLAGS="-Wno-error -fcommon" HOSTCFLAGS="-fcommon" Image.gz || make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j4 KCFLAGS="-Wno-error -fcommon" HOSTCFLAGS="-fcommon" Image
 
-          KFLAGS="-Wno-error -fcommon -Wno-array-bounds -Wno-stringop-overflow -Wno-stringop-overread -Wno-format-truncation -Wno-unused-but-set-variable -Wno-maybe-uninitialized -Wno-restrict -Wno-zero-length-bounds -Wno-format-overflow -Wno-use-after-free -Wno-address-of-packed-member"
-
-          for tgt in Image.gz Image; do
-            echo ">>> Coba target: $tgt"
-            if make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS="-fcommon" \
-                 -j$(nproc) KCFLAGS="$KFLAGS" "$tgt"; then
-              echo ">>> SUKSES: $tgt"
-              echo "$tgt" > /tmp/target.txt
-              exit 0
-            fi
-          done
-
-          echo ">>> Semua target gagal"
-          exit 1
-
-      - name: Repack new_boot.img
+      - name: Repack boot
         run: |
-          cd ksrc
           wget -q https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk
           unzip -o Magisk-v27.0.apk 'lib/x86_64/libmagiskboot.so'
-          mv lib/x86_64/libmagiskboot.so ../magiskboot
-          chmod +x ../magiskboot
-          cd ..
-
+          mv lib/x86_64/libmagiskboot.so magiskboot
+          chmod +x magiskboot
           ./magiskboot unpack stock_boot.img
-
-          KOUT="ksrc/arch/arm64/boot"
-          if [ -f "$KOUT/Image.gz" ]; then
-            cp "$KOUT/Image.gz" kernel
-          elif [ -f "$KOUT/Image" ]; then
-            gzip -c "$KOUT/Image" > kernel
-          else
-            echo "Output kernel tidak ada di $KOUT"
-            ls -lh "$KOUT" || true
-            exit 1
-          fi
-
+          cp ksrc/arch/arm64/boot/Image kernel 2>/dev/null || gzip -dc ksrc/arch/arm64/boot/Image.gz > kernel
           ./magiskboot repack stock_boot.img new_boot.img
-          ls -lh new_boot.img
 
-      - name: Upload new_boot.img
+      - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: X669C-NetHunter-BootImg
+          name: new_boot
           path: new_boot.img
-          if-no-files-found: error
