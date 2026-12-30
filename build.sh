@@ -16,54 +16,38 @@ rm -rf ksrc
 git clone --depth=1 https://github.com/InnovaTexProject/kernel-source-infinix-x669c.git ksrc
 test -f ksrc/Makefile || { echo "ksrc/Makefile tidak ada"; exit 1; }
 
-echo "=== Lengkapi file hilang dari vanilla 4.19.325 ==="
+echo "=== Ambil vanilla Linux 4.19.325 ==="
 wget -q https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.19.325.tar.xz
 tar -xf linux-4.19.325.tar.xz
+
+echo "=== Lengkapi file yang hilang ==="
 rsync -a --ignore-existing linux-4.19.325/ ksrc/
+
+echo "=== Paksa ganti lib/Kconfig.debug yang rusak dengan versi vanilla ==="
+mkdir -p ksrc/lib
+cp -f linux-4.19.325/lib/Kconfig.debug ksrc/lib/Kconfig.debug
+cp -f linux-4.19.325/lib/Kconfig.kasan ksrc/lib/Kconfig.kasan 2>/dev/null || true
+
+echo "=== Paksa ganti scripts/gcc-plugins/Kconfig minimal ==="
+mkdir -p ksrc/scripts/gcc-plugins
+cat > ksrc/scripts/gcc-plugins/Kconfig <<'EOF'
+config HAVE_GCC_PLUGINS
+	bool
+
+config GCC_PLUGINS
+	bool "GCC plugins"
+	depends on HAVE_GCC_PLUGINS
+	default n
+EOF
+
 rm -rf linux-4.19.325 linux-4.19.325.tar.xz
 
 cd ksrc
 chmod +x scripts/config 2>/dev/null
 
-echo "=== Patch Kconfig recursive dependency ==="
-printf 'config HAVE_GCC_PLUGINS\n\tbool\nconfig GCC_PLUGINS\n\tbool\n\tdefault n\n' > scripts/gcc-plugins/Kconfig
-
-python3 - <<'PY'
-import re, os
-for root, _, files in os.walk("."):
-    if ".git" in root:
-        continue
-    for fn in files:
-        if fn.startswith("Kconfig"):
-            p = os.path.join(root, fn)
-            try:
-                lines = open(p, errors="ignore").readlines()
-            except Exception:
-                continue
-            out = []
-            skip = False
-            changed = False
-            for line in lines:
-                s = line.strip()
-                if re.match(r'^(menu)?config\s+\w*GCC_PLUGIN\w*', s):
-                    skip = True
-                    out.append("# " + line)
-                    changed = True
-                    continue
-                if skip:
-                    if s == "" or line[:1] in (" ", "\t"):
-                        out.append("# " + line if s else line)
-                        continue
-                    skip = False
-                if "GCC_PLUGIN_STRUCTLEAK" in line:
-                    out.append("# " + line)
-                    changed = True
-                else:
-                    out.append(line)
-            if changed:
-                open(p, "w").writelines(out)
-                print("Patch:", p)
-PY
+echo "=== Putus recursive dependency di security/Kconfig.hardening ==="
+sed -i '/select GCC_PLUGIN_STRUCTLEAK_BYREF_ALL/d' security/Kconfig.hardening
+sed -i '/GCC_PLUGIN_STRUCTLEAK/d' security/Kconfig.hardening
 
 echo "=== Patch injeksi Wi-Fi mac80211 (opsional) ==="
 wget -q -O /tmp/wifi_inj.patch https://raw.githubusercontent.com/shouryamusic51-gif/android_kernel_samsung_a042f_nethunter-/main/add-wifi-injection-4.19.patch
@@ -77,7 +61,7 @@ if [ -s /tmp/gen4m.patch ]; then
   git apply /tmp/gen4m.patch 2>/dev/null || patch -p1 --batch --forward < /tmp/gen4m.patch 2>/dev/null || true
 fi
 
-echo "=== Siapkan .config NetHunter ==="
+echo "=== Siapkan .config ==="
 CFG=$(find "$GITHUB_WORKSPACE" -maxdepth 4 -name "x669c-4.19.325.config" | head -n 1)
 test -n "$CFG" || { echo "x669c-4.19.325.config tidak ditemukan"; exit 1; }
 echo "Pakai config: $CFG"
