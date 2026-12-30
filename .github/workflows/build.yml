@@ -40,20 +40,16 @@ jobs:
           cd ksrc
 
           if [ ! -f scripts/kconfig/Makefile ]; then
-            echo "scripts tidak ada di repo kernel. Ambil dari vanilla Linux 4.19.325..."
+            echo "scripts tidak ada, ambil dari vanilla..."
             cd ..
-
             wget -q https://cdn.kernel.org/pub/linux/kernel/v4.x/linux-4.19.325.tar.xz
             tar -xf linux-4.19.325.tar.xz linux-4.19.325/scripts
             rm -rf ksrc/scripts
             cp -r linux-4.19.325/scripts ksrc/scripts
-
             [ -f ksrc/Kbuild ] || cp linux-4.19.325/Kbuild ksrc/ || true
             [ -f ksrc/Kconfig ] || cp linux-4.19.325/Kconfig ksrc/ || true
-
             rm -f linux-4.19.325.tar.xz
             rm -rf linux-4.19.325
-
             cd ksrc
           else
             echo "scripts sudah ada"
@@ -62,18 +58,50 @@ jobs:
           ls -la scripts/kconfig/Makefile
           chmod +x scripts/config 2>/dev/null || true
 
-      - name: Patch Kconfig recursive dependency
+      - name: Matikan gcc-plugins/Kconfig dari source (putus recursive dependency)
         run: |
           cd ksrc
 
-          echo "=== Sebelum patch ==="
-          grep -n "GCC_PLUGIN_STRUCTLEAK_BYREF_ALL" security/Kconfig.hardening || true
+          echo "=== File yang source scripts/gcc-plugins/Kconfig ==="
+          grep -rl "scripts/gcc-plugins/Kconfig" . 2>/dev/null || echo "(tidak ada)"
 
-          # Putus recursive dependency: hapus select GCC_PLUGIN_STRUCTLEAK_BYREF_ALL
-          sed -i '/select GCC_PLUGIN_STRUCTLEAK_BYREF_ALL/d' security/Kconfig.hardening
+          python3 - <<'PY'
+import os, re
+root = "."
+needle = "scripts/gcc-plugins/Kconfig"
+patched = []
+for dirpath, _, files in os.walk(root):
+    if ".git" in dirpath:
+        continue
+    for fn in files:
+        if fn != "Kconfig" and not fn.endswith(".kconfig") and fn != "Kconfig.include":
+            continue
+        p = os.path.join(dirpath, fn)
+        try:
+            with open(p, "r", errors="ignore") as f:
+                lines = f.readlines()
+        except Exception:
+            continue
+        changed = False
+        out = []
+        for line in lines:
+            s = line.strip()
+            if needle in s and (s.startswith("source ") or s.startswith("source	")):
+                out.append("# " + line)
+                changed = True
+            else:
+                out.append(line)
+        if changed:
+            with open(p, "w") as f:
+                f.writelines(out)
+            patched.append(p)
+print("Patched files:")
+for x in patched:
+    print(" -", x)
+PY
 
-          echo "=== Sesudah patch ==="
-          grep -n "GCC_PLUGIN_STRUCTLEAK_BYREF_ALL" security/Kconfig.hardening || true
+          echo "=== Verifikasi ==="
+          grep -rn "scripts/gcc-plugins/Kconfig" . 2>/dev/null | grep -v "^\s*#" | grep -v ":#" || echo "Sudah tidak ada source aktif"
 
       - name: Siapkan .config + NetHunter
         run: |
